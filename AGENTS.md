@@ -25,7 +25,10 @@ noticing an absent Slack ping.**
 | `watch.py` | yes | The whole engine: routine health calc, launchd checks, server probes, dashboard render. |
 | `morning_page.py` | yes | **Read-only** one-screen Morning Page renderer: bullet summary, today's fires timeline, needs-a-look, alerts, fleet, Claude plan limits, token burn by vendor (+7-day cost). Reads `ops-status.json`, the snapshot, heartbeats, the digest queue, the Token Burn JSON files, and the Command Center's `USAGE_SUMMARY`; writes only `morning-page.html`. |
 | `fleet_watchdog.py` | yes | **Out-of-band** liveness monitor run by launchd, NOT by Claude. Judges routine health from work artifacts + the Claude app log; never from `lastRunAt`. See `WATCHDOG.md`. |
+| `daily_summary.py` | yes | The one daily #ops-control message, sent by `slack_ops_poller.py` each morning. Reads `ops-status.json`; never re-judges a status. |
 | `WATCHDOG.md` | yes | Why the fleet watchdog exists (the 2026-08-19 outage), how it detects, and how to operate/test it. |
+| `runs/daily-summary-state.json` | **no (gitignored)** | Whether today's summary went out. |
+| `tests/` | yes | Stdlib unit tests for the summary and the watchdog. Watchdog: synthetic replays of the Aug 19 and Dec 6 outages and the Dec 23-30 false alarms. |
 | `runs/watchdog-state.json` | **no (gitignored)** | Fleet-watchdog dedup state + awake-tick ledger. |
 | `SCHEDULE.md` | yes | How the daily ops-watcher sweep is scheduled + prerequisites. |
 | `CONTRIBUTING.md` | yes | Commit format + README standards (canonical copy). |
@@ -107,6 +110,9 @@ Invariants an agent must preserve:
 10. The STALLED detail must not assert a single cause unless a matched scheduler run record proves it
     (2026-09-29: two "approval prompt" stalls were API deaths). A `succeeded` record is never proof
     of work — the 2026-09-20 briefing run was "succeeded" after 6 seconds.
+12. `daily_summary.py` posts at most once a day and never shows data over 2 hours old as health. Its trigger
+    stays outside Claude (the launchd poller): from `watch.py` or a routine prompt it would go silent in
+    the very outage it has to report. A status it does not know is listed as broken, never dropped.
 11. `SHADOW` in watch.py flips to False only on Ed's explicit approval after the shadow review. Until
     then a shadow proposal must never change a routine's `status`.
 
@@ -123,7 +129,8 @@ Pipeline — native Mac runtime.
    and renders `mission-control.html` (8 purpose-group cards, script-jobs table, servers strip,
    attention list, >26h staleness banner).
 3. The watcher agent routes the printed summary per the escalation policy: urgent → one Slack DM to
-   Ed; noteworthy → Lane-2 digest rows; healthy → dashboard only.
+   Ed; noteworthy → Lane-2 digest rows; healthy → dashboard only. Separately, the poller posts the one
+   daily summary after 8:15 AM (`daily_summary.py`), healthy or not.
 4. `python3 morning_page.py` (same runners, right after `watch.py`: ops-watcher 8:04 AM, fleet-sentinel
    9 AM and 8 PM sweeps) renders `morning-page.html` from the files step 2 just wrote plus the Token
    Burn JSON and the Command Center's `USAGE_SUMMARY` block. Summary bullets are computed from the
@@ -138,7 +145,8 @@ Pipeline — native Mac runtime.
   `check_script_jobs()`. Mirror it in `fleet_watchdog.py` `ROUTINES` (cron + evidence) and in
   `morning_page.py` `TIMELINE_LAUNCHD`.
 - **New server:** add to `SERVERS` (`kind: "port"` local, `kind: "http"` with `max_age_h` + `remote`).
-- **New status:** add to `BADGE` and, if it affects escalation, to `BAD_*` tuples.
+- **New status:** add to `BADGE` and, if it affects escalation, to `BAD_*` tuples. Add healthy or amber
+  ones to `SECTIONS` in `daily_summary.py` too; otherwise the summary lists them as broken.
 - **Layout:** all HTML/CSS lives in `render_html()`; brand tokens are inlined per Ed's brand guide.
 - **Digest queue view:** one list item per open row, newest first. `digest_headline()` (first sentence,
   90-char cap, "source YYYY-MM-DD:" prefix stripped) is the title; `digest_bullets_html()` turns the
@@ -176,6 +184,7 @@ Run before declaring a change done:
 6. Scrub grep (`grep -rniE "@gmail|xoxb-|\bsk-[a-z0-9]{8,}|api[_-]key\s*[:=]" --exclude-dir=.git .`)
    matches nothing committed.
 7. Staged named paths only, and `git diff --cached --name-status --diff-filter=D` prints nothing — staging rules: [CONTRIBUTING.md → What to Stage](CONTRIBUTING.md#what-to-stage--never-commit-blindly).
+7b. `/usr/bin/python3 -m unittest discover -s tests` passes (about 30 seconds; sends nothing).
 8. `python3 ~/.claude/skills/repo-standard/scripts/repo-check.py .` reports no FAIL lines.
 
 ## ⚠ `lastRunAt` IS NOT A LIVENESS SIGNAL

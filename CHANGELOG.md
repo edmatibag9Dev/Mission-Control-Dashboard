@@ -4,6 +4,41 @@ All notable changes to Mission Control Dashboard are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); dates are America/Los_Angeles.
 Gitignored data/output files are never committed.
 
+## [2026-12-30] — One daily summary in #ops-control
+
+### Added
+- **`daily_summary.py`** — one message each morning after 8:15 AM: OK counts for routines, script jobs and
+  servers, then a line per problem. Data over 2 hours old is reported as "DATA IS OLD, health unknown", with
+  no counts. At most one message a day.
+- **`tests/test_daily_summary.py`** — timing, once-a-day, stale and corrupt data, offline and late-wake cases.
+
+### Changed
+- **Healthy days are no longer fully silent.** Ed asked for a daily report because he cannot open the dashboard
+  every day; SCHEDULE.md and AGENTS.md now say so.
+- **`slack_ops_poller.py`** — triggers the summary (its launchd job needs no Claude), and uses the Mac's own
+  clock instead of the `TZ` in the plist.
+
+
+## [2026-12-30] — Watchdog stops calling a healthy fleet blocked
+
+### Fixed
+- **`fleet_watchdog.py`** — a stale-sign-in warning (`AUTH_WARN`) alerts only when the fleet has also gone
+  quiet. One log line used to be enough: 21 false "blocked" alerts from 2026-12-23 to 12-30.
+- **`fleet_watchdog.py`** — ignores an inherited `TZ` and accepts a run up to 90 minutes before its slot.
+  A pinned `America/Los_Angeles` put the watchdog an hour behind the Mac after 2026-11-01, so 9-14 of 18
+  healthy routines read stale.
+- **`fleet_watchdog.py`** — `AUTH_BLOCKED` needs a failed start newer than the last good one.
+- **`fleet_watchdog.py`** — one routine failing alone is reported. It used to be filed as backlog as soon as
+  any other routine started.
+
+### Changed
+- Outage length in the Recovered message counts from the last sign of life, not the first log warning.
+- 12 hours of awake silence now alerts even when sign-in looks fine.
+
+### Added
+- **`tests/`** — synthetic replays of Aug 19, Dec 6 and Dec 23-30, plus single-routine and Mac-asleep cases.
+
+
 ## [2026-11-05] — Mac Studio gainers-analysis job in Script jobs
 
 ### Added

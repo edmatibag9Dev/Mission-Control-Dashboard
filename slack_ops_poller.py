@@ -38,10 +38,15 @@ CONFIG (all under ~/.config/claude-alerts/, chmod 600, no trailing newline)
 
 STATE   runs/ops-poller-state.json {channel_id, last_ts}. First run stores
         the current newest ts and processes nothing — no history replay.
+DAILY SUMMARY  Each tick also calls daily_summary.maybe_post(), which sends one
+        Mission Control summary to #ops-control each morning (2026-12-30). It keeps
+        its own state file: ops-poller-state.json is rewritten only after a
+        successful Slack read, because watch.py uses its mtime as a success stamp.
 CONTRACT  Always exits 0. Outcome lines go to the log; a poller failure must
         never cascade. Replies land in-thread on the triggering message.
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -50,6 +55,12 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+
+# The Mac's own clock decides "morning", not the TZ pinned in the launchd plist: that is an
+# hour behind the Mac in winter (see the same note in fleet_watchdog.py).
+os.environ.pop("TZ", None)
+if hasattr(time, "tzset"):
+    time.tzset()
 
 HOME = Path.home()
 ROOT = Path(__file__).resolve().parent
@@ -254,7 +265,17 @@ def handle(token, channel_id, msg):
         log(f"kick {arg}: {outcome}")
 
 
+def post_daily_summary():
+    """Needs no bot token (webhook delivery), and never lets a summary problem stop the poller."""
+    try:
+        import daily_summary
+        daily_summary.maybe_post(log)
+    except Exception as e:
+        log(f"daily summary error: {e.__class__.__name__}: {e}")
+
+
 def main():
+    post_daily_summary()
     token = read_secret("ops-bot_token")
     user_id = read_secret("ops-user_id")
     if not token or not user_id:

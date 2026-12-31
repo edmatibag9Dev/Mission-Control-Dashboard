@@ -24,6 +24,8 @@ task, daily 8:04 AM)          guards: skip-if-landed,     rerun/ack queued for
   → #ops-control              tripwire
 ```
 
+- **Daily summary:** the poller also posts one fleet summary to #ops-control after 8:15 AM. "DATA IS OLD"
+  = the morning check did not finish (see §3.1). No summary at all = the Mac or the poller is down.
 - Each detection layer watches the other: ops-watcher checks the watchdog's `last-ok` stamp;
   the watchdog checks routines' work artifacts. Neither can die invisibly.
 - **Channel rule:** everything ops goes to **#ops-control** (private; webhook identity so it
@@ -56,7 +58,8 @@ The sentinel may **refuse** a `rerun`, by design. Refusals it will report:
 
 ### 3.1 Fleet-wide silence / auth outage (the 8/19 class)
 **Signature:** watchdog alert in #ops-control (`AUTH_BLOCKED` / stale routines), or the app
-log line `session_stale_relogin`.
+log line `session_stale_relogin` **together with** failed starts or a quiet fleet. The log line alone
+is not an outage (2026-12-23 to 12-30: a week of warnings, every routine ran).
 **What works:** ONLY an interactive re-login — Claude Desktop → sign out → sign in. No Slack
 command, no agent, no script can or should do this (credentials are owner-only, SPEC
 invariant 4, Lane 4).
@@ -138,6 +141,7 @@ Mac side:
 | Thing | Where |
 |---|---|
 | Poller + plist | this repo: `slack_ops_poller.py`, `com.edmatibag.slack-ops-poller.plist` |
+| Daily summary | this repo: `daily_summary.py` (state: `runs/daily-summary-state.json`) |
 | Watchdog | this repo: `fleet_watchdog.py` (design doc: `WATCHDOG.md`) |
 | Health engine + dashboard | this repo: `watch.py` → `mission-control.html` |
 | Sentinel / ops-watcher prompts | `~/.claude/scheduled-tasks/{fleet-sentinel,ops-watcher}/SKILL.md` (backups: `AI-orchestration-layer/scheduled-tasks/`) |

@@ -39,6 +39,12 @@
 
 ## Notifications
 
-Healthy days are silent by design: the dashboard refresh and a one-line run report are the entire
-output. Slack DMs happen only for severity-gate issues; noteworthy items ride the separate
+**One daily summary (since 2026-12-30, at Ed's request).** Every morning #ops-control gets one message
+covering routines, script jobs and servers, healthy or not, so the fleet can be followed without opening
+the dashboard. `slack_ops_poller.py` (launchd, no Claude) sends it from `daily_summary.py` on its first
+tick after 8:15 AM. If `ops-status.json` is over 2 hours old it waits 30 minutes, then sends "DATA IS OLD,
+health unknown" with no counts. Installed after 9:15 AM, it starts the next morning. No message by 9:15 AM is itself a warning: Mac asleep or offline, or the
+poller is down.
+
+Apart from that summary, healthy days stay silent. Slack DMs happen only for severity-gate issues; noteworthy items ride the separate
 `evening-digest` task (~7:12 PM) per the escalation policy.

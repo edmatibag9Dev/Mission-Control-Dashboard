@@ -38,6 +38,14 @@ Three independent reasons it stayed invisible — the watchdog is built to defea
    alert say *"sign in again"* instead of *"things are quiet."*
    `LOG_UNREADABLE` never renders as `AUTH_OK`.
 
+   **What counts as blocked (since 2026-12-30).** `AUTH_BLOCKED` = a `Cannot start session` newer than
+   the last confirmed start; it alerts at once. `AUTH_WARN` = stale-sign-in lines and no failed start;
+   it alerts only when the fleet has *also* gone quiet: 3 hourly `fleet-sentinel` slots with no sign of
+   life, or a Claude routine's slot missed with nothing heard since, or 12 h of silence.
+   Why both halves matter: from 2026-12-23 the app logged the warning for a week while every routine
+   ran (21 false "blocked" alerts), but the 2026-12-06 outage (18 h, evening runs lost) logged **zero**
+   `Cannot start session`, so waiting for that line alone would have missed it.
+
    **Recovery is detected only from `Confirmed task run for:`** — emitted when a scheduled session
    actually started, and absent for all 11 days of the outage. `clearing latched
    session_stale_relogin failures` was tried and **rejected on evidence**: the app clears the latch
@@ -47,7 +55,9 @@ Three independent reasons it stayed invisible — the watchdog is built to defea
 
    **Backlog vs stale.** After a fix, routines still carry the fires they missed while auth was
    broken. A fire due *before* the recovery moment is classified `backlog` — reported as expected,
-   never alerted, and cleared when the routine next runs. Without this the all-clear reads as a
+   never alerted, and cleared when the routine next runs. The recovery moment is stored in the state
+   file (`auth_recovered_at`) when a real outage closes. Before 2026-12-30 it was the newest confirmed
+   run, so one routine failing alone became "backlog" as soon as any other routine started. Without this the all-clear reads as a
    second incident ("12 routines stale — no auth failure found").
 
 ## False-alarm suppression
@@ -61,6 +71,12 @@ A **cold-start guard** (`MIN_TICKS_FOR_STALE = 3`) means a fresh or reset state 
 staleness verdict — with no tick history there is no evidence the Mac was awake, so
 "did not run" and "machine was off" are indistinguishable. Without this, first install alerted
 on 10 routines.
+
+**Clock.** The script drops any inherited `TZ` and uses the Mac's own time zone, because that is what
+the routines fire on. A launchd `TZ` of `America/Los_Angeles` matched the Mac (UTC-7) only until US
+daylight time ended on 2026-11-01; after that every on-time run looked an hour early, and 9-14 of 18
+healthy routines read stale. A run up to 90 minutes before its slot also counts for that slot
+(`EARLY_SLACK`), so a mismatched system clock cannot bring this back.
 
 ## Alert fatigue
 
@@ -161,3 +177,9 @@ unmodified, so the incident replays against real data with nothing fabricated:
 ```
 
 **If the gate does not fire, the watchdog is not finished.** Both currently pass.
+
+Without those logs, the synthetic replays of Aug 19, Dec 6 and Dec 23-30 must pass:
+
+```bash
+/usr/bin/python3 -m unittest discover -s tests
+```

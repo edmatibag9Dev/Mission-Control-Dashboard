@@ -54,6 +54,14 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+# Judge schedules on the Mac's own clock, never on an inherited TZ. The routines fire on the
+# Mac's local time (UTC-7 all year). TZ=America/Los_Angeles matched that only until daylight
+# time ended on 2026-11-01; from then on every on-time run looked like it came BEFORE its
+# slot, and 9-14 of 18 healthy routines were listed as stale.
+os.environ.pop("TZ", None)
+if hasattr(time, "tzset"):
+    time.tzset()
+
 HOME = Path.home()
 ROOT = Path(__file__).resolve().parent
 ORCHESTRATION = HOME / "Documents/Claude/Projects/AI-orchestration-layer"
@@ -76,6 +84,7 @@ SLACK_CHANNEL = "ops-control" if _OPS_WEBHOOK.exists() else "ai-briefing"
 GRACE_DEFAULT = timedelta(minutes=120)
 AWAKE_GRACE = timedelta(minutes=60)
 LATE_SLACK = timedelta(seconds=120)
+EARLY_SLACK = timedelta(minutes=90)   # clock-mismatch tolerance for routines that fire once a day or less
 TICK_COVERAGE = timedelta(minutes=60)
 FLEET_SILENCE_AWAKE = timedelta(hours=12)
 AUTH_WINDOW = timedelta(hours=24)
@@ -87,6 +96,13 @@ MAX_LOG_BYTES = 40 * 1024 * 1024
 MAX_TICKS = 200
 MIN_TICKS_FOR_STALE = 3   # cold-start guard: need real awake history before judging staleness
 LOG_STALE_HOURS = 48
+# AUTH_WARN (a stale-sign-in line, no failed start) is only a hint: from 2026-12-23 the app
+# logged it for a week while every routine ran. It counts as an outage only when the fleet
+# has also gone quiet. fleet-sentinel reports hourly in the day, so it is the pulse.
+PULSE_TASK, PULSE_CRON = "fleet-sentinel", "12 6-21 * * *"
+PULSE_MISSES = 3                          # this many hourly slots with no sign of life
+PULSE_LAG = timedelta(minutes=45)         # time a pulse run gets to report
+PULSE_RECENT = timedelta(hours=48)        # ignore the pulse if the task looks retired
 
 HB = "HB"          # heartbeat.jsonl row for this task
 MT = "MTIME"       # file mtime, solid evidence
@@ -136,6 +152,10 @@ ROUTINES = [
 # Deliberately excluded: freshwater-trip-log (manual), open-brain-wiki-update
 # (disabled), and the RETIRED earnings-put Claude tasks — am-recheck, pxo-capture,
 # t1-recheck, and (2026-09-10) the weekly-scan task — all disabled for history.
+
+# These run under launchd, not Claude: their heartbeats say nothing about Claude sign-in.
+LAUNCHD_JOBS = {"dashboards-sync", "earnings-put-daily-scan", "earnings-put-weekly-scan",
+                "earnings-put-weekly-report"}
 
 LOCAL_TZ = datetime.now().astimezone().tzinfo
 
@@ -400,7 +420,7 @@ def scan_auth(logdir, now):
     """
     out = {"verdict": "LOG_UNREADABLE", "n_stale": 0, "n_cannot": 0, "latched": False,
            "cleared": {}, "episode_start": None, "newest_line": None, "files_read": 0,
-           "newest_failure": None, "newest_recovery": None}
+           "newest_failure": None, "newest_recovery": None, "newest_cannot": None}
     logdir = Path(logdir)
     names = ["main.log", "main1.log", "main2.log", "main3.log", "main4.log"]
     files = [logdir / n for n in names if (logdir / n).exists()]
@@ -456,6 +476,8 @@ def scan_auth(logdir, now):
                 if ts >= cutoff:
                     if RE_CANNOT.search(line):
                         out["n_cannot"] += 1
+                        if out["newest_cannot"] is None or ts > out["newest_cannot"]:
+                            out["newest_cannot"] = ts
                         if out["newest_failure"] is None or ts > out["newest_failure"]:
                             out["newest_failure"] = ts
                     cm = RE_CLEARED.search(line)
@@ -481,7 +503,8 @@ def scan_auth(logdir, now):
         # how many failures remain inside the 24h window.
         out["verdict"] = "AUTH_OK"
         out["latched"] = False
-    elif out["n_cannot"] >= 1:
+    elif out["newest_cannot"] is not None and (rec is None or out["newest_cannot"] > rec):
+        # Only a failed start NEWER than the last good start means blocked now.
         out["verdict"] = "AUTH_BLOCKED"
     elif out["n_stale"] >= 1:
         out["verdict"] = "AUTH_WARN"
@@ -501,6 +524,45 @@ def claude_running():
 
 # ------------------------------------------------------------------ assess
 
+def early_slack(cron):
+    """How far before its slot a run may land and still count for that slot."""
+    minute, hour = cron.split()[:2]
+    return EARLY_SLACK if hour.isdigit() and minute.isdigit() else LATE_SLACK
+
+
+def last_sign_of_life(auth, hb_latest):
+    """Newest proof that an unattended Claude session ran: a confirmed start or a heartbeat."""
+    seen = [ts for t, ts in hb_latest.items() if t not in LAUNCHD_JOBS]
+    if auth.get("newest_recovery") is not None:
+        seen.append(auth["newest_recovery"])
+    return max(seen) if seen else None
+
+
+def runs_blocked(now, ticks, auth, rows, hb_latest, fleet_silent):
+    """True when scheduled Claude runs are really down, not just when sign-in looks stale.
+
+    AUTH_BLOCKED (a session failed to start, none has started since) is proof by itself.
+    AUTH_WARN needs the fleet to be quiet too: 2026-12-06 was a real 18 h outage that logged
+    zero `Cannot start session`, so requiring that line would have missed it.
+    """
+    if auth["verdict"] == "AUTH_BLOCKED":
+        return True
+    if auth["verdict"] != "AUTH_WARN":
+        return False
+    if fleet_silent:
+        return True
+    alive = last_sign_of_life(auth, hb_latest)
+    if alive is None:
+        return False
+    if any(r["state"] == "stale" and r["id"] not in LAUNCHD_JOBS and r["expected"] > alive for r in rows):
+        return True
+    pulse = hb_latest.get(PULSE_TASK)
+    if pulse is None or now - pulse > PULSE_RECENT:
+        return False
+    return (count_fires(PULSE_CRON, alive, now - PULSE_LAG) >= PULSE_MISSES
+            and awake_minutes(ticks, alive, now) >= PULSE_MISSES * 60 - 30)
+
+
 def assess(now, ticks, hb_latest, hb_newest, auth_ok_since=None):
     # COLD START: with no tick history we have no evidence the Mac was awake, so
     # we cannot distinguish "routine did not run" from "machine was off". A fresh
@@ -513,6 +575,9 @@ def assess(now, ticks, hb_latest, hb_newest, auth_ok_since=None):
     # failure found" reads as a second incident. A fire that was DUE BEFORE auth
     # recovered is classified "backlog": it clears on its own when the routine next
     # runs, and it never alerts. Only a fire missed AFTER recovery is a real fault.
+    # `auth_ok_since` is therefore the end of the last REAL outage (kept in the state file),
+    # not the newest confirmed run: that moves forward with every start, so until 2026-12-30
+    # one routine failing alone was filed as "backlog" as soon as any other routine ran.
     rows = []
     for task, cron, grace_min, evidence in ROUTINES:
         r = {"id": task, "cron": cron, "state": "ok", "missed": 0,
@@ -550,7 +615,7 @@ def assess(now, ticks, hb_latest, hb_newest, auth_ok_since=None):
         r["evidence"] = best
         if best is None:
             r["state"] = "unknown"          # AGENTS.md invariant: absence != failure
-        elif best >= expected - LATE_SLACK:
+        elif best >= expected - early_slack(cron):
             r["state"] = "ok"
         else:
             r["weak"] = only_weak
@@ -562,10 +627,10 @@ def assess(now, ticks, hb_latest, hb_newest, auth_ok_since=None):
         rows.append(r)
 
     fleet_silent = False
-    if auth_ok_since is not None:
-        pass  # backlog silence is expected right after a fix; not a fleet-down signal
-    elif hb_newest is not None and not cold:
-        fleet_silent = awake_minutes(ticks, hb_newest, now) >= FLEET_SILENCE_AWAKE.total_seconds() / 60.0
+    if hb_newest is not None and not cold:
+        # Silence before a recovery belongs to the outage that just ended.
+        since = max(hb_newest, auth_ok_since) if auth_ok_since is not None else hb_newest
+        fleet_silent = awake_minutes(ticks, since, now) >= FLEET_SILENCE_AWAKE.total_seconds() / 60.0
     return rows, fleet_silent
 
 
@@ -584,7 +649,8 @@ def render_auth_msg(now, auth, rows, hb_newest, hb_latest, stale, running):
     if len(names) > 4:
         shown += ", +%d more" % (len(names) - 4)
     lines = []
-    lines.append("*[fleet-watchdog] Scheduled runs are blocked — Claude sign-in is stale*")
+    lines.append("*[fleet-watchdog] Scheduled runs %s blocked — Claude sign-in is stale*"
+                 % ("are" if auth.get("verdict") == "AUTH_BLOCKED" else "look"))
     lines.append("")
     latch = ("The app latched this at *%s* and now short-circuits every fresh `/authorize`, "
              "so it will *not* self-heal on its own." % fmt(ep)) if auth.get("latched") else \
@@ -620,18 +686,27 @@ def render_auth_msg(now, auth, rows, hb_newest, hb_latest, stale, running):
 def render_stale_msg(now, auth, rows, stale, weak_stale, running):
     byid = dict((r["id"], r) for r in rows)
     lines = []
-    lines.append("*[fleet-watchdog] %d scheduled routine%s stale — no auth failure found*"
-                 % (len(stale), " is" if len(stale) == 1 else "s are"))
+    if stale:
+        why = "not a sign-in outage" if auth.get("verdict") == "AUTH_WARN" else "no auth failure found"
+        lines.append("*[fleet-watchdog] %d scheduled routine%s stale — %s*"
+                     % (len(stale), " is" if len(stale) == 1 else "s are", why))
+    else:
+        lines.append("*[fleet-watchdog] No routine has reported for over %dh — no auth failure found*"
+                     % (FLEET_SILENCE_AWAKE.total_seconds() // 3600))
     lines.append("")
     if auth.get("verdict") == "LOG_UNREADABLE":
         lines.append("The Claude log could *not be read*, so the cause layer is blind — check permissions on "
                      "`~/Library/Logs/Claude/`.")
+    elif auth.get("verdict") == "AUTH_WARN":
+        lines.append("The Claude log has a stale sign-in warning, but other routines have run since these were "
+                     "due, so sign-in is probably *not* the cause.")
     else:
         lines.append("The Claude log shows no `session_stale_relogin` and no `Cannot start session` in the "
                      "last 24h, so this is *not* the Aug-19 failure mode."
                      + (" Claude Desktop is *not running*." if running is False else ""))
     lines.append("")
-    lines.append("*Missed:*")
+    if stale:
+        lines.append("*Missed:*")
     for t in sorted(stale):
         r = byid[t]
         lines.append("• %s — %d fire%s missed, last evidence %s"
@@ -647,10 +722,21 @@ def render_stale_msg(now, auth, rows, stale, weak_stale, running):
     return "\n".join(lines)
 
 
+def incident_start(inc):
+    """When runs stopped. The first stale-sign-in line can be days older than the outage."""
+    return (parse_ts(inc.get("last_alive")) or parse_ts(inc.get("episode_start"))
+            or parse_ts(inc.get("opened_at")))
+
+
 def render_recovery_msg(now, inc, rows, hb_latest, auth_ok_since, backlog):
-    opened = parse_ts(inc.get("episode_start")) or parse_ts(inc.get("opened_at"))
+    opened = incident_start(inc)
     cause = inc.get("opened_verdict") or inc.get("auth_verdict") or "unknown"
     lines = []
+    if inc.get("opened_kind") == "stale":
+        lines.append("*[fleet-watchdog] Recovered* — no routine is overdue any more, %s." % fmt(now))
+        lines.append("")
+        lines.append("Was overdue: %s." % (" · ".join(inc.get("stale_set") or []) or "whole fleet silent"))
+        return "\n".join(lines)
     lines.append("*[fleet-watchdog] Recovered* — scheduled runs are working again, %s." % fmt(now))
     lines.append("")
     if opened and (now - opened).total_seconds() > 0:
@@ -756,20 +842,30 @@ def main():
     hb_latest, hb_newest = read_heartbeats(hb_path, upto=now)
 
     auth = scan_auth(logdir, now)
-    auth_ok_since = auth["newest_recovery"] if auth["verdict"] == "AUTH_OK" else None
+    alive = last_sign_of_life(auth, hb_latest)
+    auth_ok_since = parse_ts(st.get("auth_recovered_at"))
+    if auth_ok_since is not None and auth_ok_since > now:
+        auth_ok_since = None          # replay must not see its own future
     rows, fleet_silent = assess(now, ticks, hb_latest, hb_newest, auth_ok_since)
+    blocked = runs_blocked(now, ticks, auth, rows, hb_latest, fleet_silent)
+    was = st.get("incident", {})
+    if was.get("state") == "open" and was.get("kind") == "auth" and not blocked:
+        # Outage just ended: what was missed during it is backlog, not a new fault.
+        auth_ok_since = alive or now
+        st["auth_recovered_at"] = auth_ok_since.isoformat()
+        rows, fleet_silent = assess(now, ticks, hb_latest, hb_newest, auth_ok_since)
     running = claude_running()
 
     stale = sorted(r["id"] for r in rows if r["state"] == "stale" and not r["weak"])
     weak_stale = sorted(r["id"] for r in rows if r["state"] == "stale" and r["weak"])
     backlog = sorted(r["id"] for r in rows if r["state"] == "backlog")
 
-    bad = bool(stale) or fleet_silent or auth["verdict"] in ("AUTH_BLOCKED", "AUTH_WARN")
-    kind = "auth" if auth["verdict"] in ("AUTH_BLOCKED", "AUTH_WARN") else ("stale" if bad else "none")
+    bad = blocked or bool(stale) or fleet_silent
+    kind = "auth" if blocked else ("stale" if bad else "none")
     signature = json.dumps([kind, auth["verdict"], stale], sort_keys=True)
 
-    logf("tick now=%s verdict=%s stale=%d weak=%d backlog=%d fleet_silent=%s claude_running=%s log_files=%d"
-         % (now.isoformat(), auth["verdict"], len(stale), len(weak_stale), len(backlog), fleet_silent,
+    logf("tick now=%s verdict=%s blocked=%s stale=%d weak=%d backlog=%d fleet_silent=%s claude_running=%s log_files=%d"
+         % (now.isoformat(), auth["verdict"], blocked, len(stale), len(weak_stale), len(backlog), fleet_silent,
             running, auth["files_read"]))
 
     inc = st.get("incident", {"state": "none"})
@@ -786,6 +882,7 @@ def main():
                "stale_set": stale, "signature": signature,
                "opened_at": now.isoformat(),
                "episode_start": auth["episode_start"].isoformat() if auth["episode_start"] else None,
+               "last_alive": alive.isoformat() if (alive and kind == "auth") else None,
                "alert_count": 0, "consecutive_runs_in_state": 0, "pending_delivery": False,
                "first_alert_at": None, "last_alert_at": None}
     elif bad and inc.get("state") == "open":
@@ -802,7 +899,7 @@ def main():
             base = (render_auth_msg(now, auth, rows, hb_newest, hb_latest, stale, running)
                     if kind == "auth" else
                     render_stale_msg(now, auth, rows, stale, weak_stale, running))
-            opened = parse_ts(inc.get("episode_start")) or parse_ts(inc.get("opened_at"))
+            opened = incident_start(inc)
             msg = base + ("\n\n_Still down — day %d._" % ((now - opened).days + 1) if opened else "\n\n_Still down._")
             inc["consecutive_runs_in_state"] = 0
         elif inc.get("pending_delivery"):
