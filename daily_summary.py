@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One short Mission Control message a day in #ops-control: routines, script jobs, servers.
+"""One short Mission Control message a day in #ops-control: routines, script jobs, servers, OpenRouter credit.
 
 WHY  Ed cannot open the dashboard daily (2026-12-30), and his job monitor reads Slack only.
      This is the one deliberate exception to "healthy days are silent": a message every
@@ -26,6 +26,8 @@ import re
 import subprocess
 from datetime import datetime, time, timedelta
 from pathlib import Path
+
+from openrouter_usage import usd
 
 ROOT = Path(__file__).resolve().parent
 STATUS_PATH = ROOT / "runs/ops-status.json"
@@ -105,6 +107,13 @@ def render(data, made, reason, now):
             if r["status"] not in healthy:
                 (amber if r["status"] in warn else broken).append(
                     "• `%s` %s: %s" % (clean(r[ident]), clean(r["status"]).upper(), clean(r.get("detail"))))
+    # OpenRouter credit is never "broken": amber when low or unreadable, silent until it is set up.
+    credit = data.get("openrouter") or {}
+    if credit.get("status") in ("ok", "low", "unreadable"):
+        if credit.get("balance") is not None:
+            counts.append("OpenRouter %s left" % clean(usd(credit["balance"])))
+        if credit["status"] != "ok":
+            amber.insert(0, "• OpenRouter credit %s: %s" % (credit["status"].upper(), clean(credit.get("detail"))))
     if broken:
         head = "*%d broken*" % len(broken) + (", %d to watch" % len(amber) if amber else "")
     else:

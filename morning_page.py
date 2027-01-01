@@ -7,7 +7,7 @@ Never touches ops-status.json, mission-control.html, the token dashboards, or an
 routine's own output. Stdlib only, always exits 0, never hangs (no network).
 
 Sources (all optional except ops-status.json — a missing source degrades to a labeled gap):
-  runs/ops-status.json                     fleet verdicts (watch.py output)
+  runs/ops-status.json                     fleet verdicts + OpenRouter credit (watch.py output)
   runs/scheduled-tasks-snapshot.json       today's fire times (cron expressions)
   runs/heartbeat.jsonl                     what actually ran today
   ORCH/runs/repair.jsonl, ops-commands.jsonl   restarts + queued Slack commands
@@ -27,6 +27,7 @@ from html import escape as esc
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import openrouter_usage  # noqa: E402  — formatting only; this page never calls OpenRouter
 import watch  # noqa: E402  — cron_matches / parse_iso; importing runs no side effects
 
 ROOT = Path(__file__).resolve().parent
@@ -344,17 +345,19 @@ def render(ctx):
     open_items = sorted(digest.get("open_items", []), key=lambda i: i.get("ts") or "", reverse=True)
     us = ctx["usage"]
     b = ctx["burn"]
+    orb = s.get("openrouter") or {"status": "off"}
+    or_flag = orb["status"] in ("low", "unreadable")
     gen = watch.parse_iso(s.get("generated_at"))
     stale = gen is None or now - gen > STALE_AFTER
 
     # ---- verdict
     n_bad = len(broken) + len(bad_jobs) + len(bad_srv)
-    n_warn = len(partial) + len(warn_srv) + len(warn_jobs) + summ.get("flags", 0)
+    n_warn = len(partial) + len(warn_srv) + len(warn_jobs) + summ.get("flags", 0) + or_flag
     if n_bad:
         vcls, vhead = "red", f"{n_bad} item{'s' if n_bad > 1 else ''} need attention."
     elif n_warn:
-        vcls, vhead = "amber", ("One routine needs a look." if len(partial) + len(broken) == 1
-                                 else f"{n_warn} things worth a look.")
+        vcls, vhead = "amber", ("One routine needs a look." if len(partial) + len(broken) == 1 and not or_flag
+                                 else f"{n_warn} thing{'s' if n_warn > 1 else ''} worth a look.")
     else:
         vcls, vhead = "green", "All clear."
     weekly = (us or {}).get("weeklyAllPct")
@@ -401,6 +404,8 @@ def render(ctx):
     else:
         r3 = "<b>Claude plan:</b> limits unavailable (Command Center block not found)."
     bl.append(r3)
+    if orb["status"] != "off":
+        bl.append(f"<b>OpenRouter:</b> {esc(orb['detail'])}.")
     tot = b["yc"] + b["yo"]
     if tot:
         pc = round(100 * b["yc"] / tot)
@@ -463,6 +468,8 @@ def render(ctx):
         look.append(("warn", "Degraded", f"{j['id']} degraded", first_sentence(j["detail"], 150), f"{mc}#jobs", "open jobs"))
     for x in warn_srv:
         look.append(("warn", "Degraded", f"{x['id']} unreachable", first_sentence(x["detail"], 150), f"{mc}#servers", "open servers"))
+    if or_flag:
+        look.append(("warn", "Degraded", f"OpenRouter credit {orb['status']}", orb["detail"], f"{mc}#openrouter", "open credit"))
     for i in open_items:
         if i.get("status") == "expiring" or (i.get("age_days") or 0) >= 12:
             look.append(("warn", "Degraded", f"digest item aging, day {i.get('age_days')}", first_sentence(i.get("text"), 160),
@@ -582,6 +589,19 @@ def render(ctx):
     meta = ctx["chatgpt_meta"] or {}
     covered = meta.get("covered_through")
     burn_stamp = f"Token Burn · file {ctx['burn_mtime'].strftime('%-I:%M %p %a') if ctx['burn_mtime'] else 'missing'} · cache excluded"
+
+    # ---- openrouter
+    openrouter_html = ""
+    if orb["status"] != "off":
+        openrouter_html = f"""
+  <section>
+    <div class="tile">
+      <h2>OpenRouter credit <span class="stamp">read {gen.strftime('%-I:%M %p %a') if gen else '?'}</span></h2>
+      <div class="big"><span class="n">{esc(openrouter_usage.usd(orb["balance"]))}</span><span class="l">left</span></div>
+      {openrouter_usage.table_html(orb, now)}
+    </div>
+  </section>
+"""
 
     # ---- stamps
     hdr_stamp = (f"Rendered {now.strftime('%-I:%M %p')} from files stamped "
@@ -741,7 +761,7 @@ a:focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}
 .links .lbl{{color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;margin-right:4px}}
 .links a::after{{content:" ↗";font-size:11px;color:var(--muted)}}
 .links .note{{margin-left:auto;color:var(--muted);font-size:12px}}
-@media (max-width:1000px){{.tiles,.two,.summary{{grid-template-columns:1fr}}.burn{{grid-template-columns:1fr}}}}
+{openrouter_usage.CSS}@media (max-width:1000px){{.tiles,.two,.summary{{grid-template-columns:1fr}}.burn{{grid-template-columns:1fr}}}}
 </style></head><body>
 <div class="page">
   {page_stale_html}
@@ -820,6 +840,7 @@ a:focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}
     </div>
   </section>
 
+{openrouter_html}
   <section class="burnrow">
     <div class="tile">
       <h2>Token burn by vendor <span class="stamp">{esc(burn_stamp)}</span></h2>

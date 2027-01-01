@@ -12,6 +12,7 @@ Reads:
   runs/digest.jsonl                   — Lane-2 queue (ESCALATION-POLICY.md Mechanics)
   runs/heartbeat.jsonl                — self-reported {task, ts, status, note} from routine footers
   launchd job evidence files + server ports/URLs (see SCRIPT_JOBS / SERVERS)
+  OpenRouter credit and spend per key (openrouter_usage.py; optional, off without its key file)
 
 Writes:
   runs/ops-status.json                — machine-readable health snapshot
@@ -31,6 +32,9 @@ import sys
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import openrouter_usage  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 ORCHESTRATION = Path.home() / "Documents/Claude/Projects/AI-orchestration-layer"
@@ -772,6 +776,8 @@ BADGE = {
     "degraded":  ("#B45309", "#E0A33E", "Degraded"),
     "note":      ("#B45309", "#E0A33E", "Note"),
     "scheduled": ("#2B6CB0", "#2B6CB0", "Scheduled"),
+    "low":       ("#B45309", "#E0A33E", "Low"),          # OpenRouter credit only
+    "unreadable": ("#B45309", "#E0A33E", "Unreadable"),  # OpenRouter credit only
 }
 
 BAD_ROUTINE = ("missed", "failed", "stalled")
@@ -792,7 +798,7 @@ def esc(s):
     return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
 
 
-def render_html(assessed, digest_items, digest_counts, jobs, servers, now):
+def render_html(assessed, digest_items, digest_counts, jobs, servers, now, openrouter=None):
     by_id = {t["taskId"]: t for t in assessed}
     active = [t for t in assessed if not t["oneTime"] and t["enabled"]]
     retired = [t for t in assessed if t["oneTime"] or t["status"] == "retired"]
@@ -872,7 +878,9 @@ def render_html(assessed, digest_items, digest_counts, jobs, servers, now):
 
     attention = ([t for t in active if t["status"] in BAD_ROUTINE + WARN_ROUTINE]
                  + [j for j in jobs if j["status"] in BAD_JOB + WARN_JOB]
-                 + [s for s in servers if s["status"] in BAD_SERVER])
+                 + [s for s in servers if s["status"] in BAD_SERVER]
+                 + ([dict(openrouter, id="OpenRouter credit")]
+                    if openrouter and openrouter["status"] in ("low", "unreadable") else []))
     aging = [i for i in digest_items if i["status"] == "expiring" or (i["age_days"] or 0) >= 12]
     attention_html = ""
     if attention or aging:
@@ -881,6 +889,14 @@ def render_html(assessed, digest_items, digest_counts, jobs, servers, now):
         lines += [f'<li><strong>digest item, {i["age_days"]}d old</strong> — {esc(digest_headline(i))}</li>'
                   for i in aging]
         attention_html = '<section id="attention"><h2>Needs attention</h2><ul class="attn">' + "\n".join(lines) + "</ul></section>"
+
+    openrouter_html = openrouter_tile = ""
+    if openrouter and openrouter["status"] != "off":
+        openrouter_tile = (f'\n  <div class="stat"><div class="n">{esc(openrouter_usage.usd(openrouter["balance"]))}</div>'
+                           '<div class="l">OpenRouter credit left</div></div>')
+        openrouter_html = (f'<section id="openrouter"><h2>OpenRouter credit</h2><div class="tablewrap orwrap">'
+                           f'{badge(openrouter["status"])} <span class="tdetail">{esc(openrouter["detail"])}</span>'
+                           f'{openrouter_usage.table_html(openrouter, now)}</div></section>\n')
 
     sev_rank = {"urgent": 0, "major": 1, "minor": 2, "info": 3}
 
@@ -974,7 +990,7 @@ tr:last-child td {{ border-bottom:none; }}
 .dgage.aging {{ color:#B45309; }} .dgage.stale {{ color:#D64545; }}
 details {{ margin-top:10px; }} summary {{ cursor:pointer; color:var(--muted); font-size:14px; }}
 footer {{ margin-top:44px; color:var(--muted); font-size:12.5px; border-top:1px solid var(--border); padding-top:14px; }}
-</style></head><body>
+.orwrap {{ padding:12px 16px; }}{openrouter_usage.CSS}</style></head><body>
 <header>
   <div class="tile">EM</div>
   <div><h1>Mission Control</h1>
@@ -989,7 +1005,7 @@ ops-watcher may not have run. Check the Scheduled panel, or refresh the snapshot
   <div class="stat"><div class="n" style="color:{'#15803D' if n_bad==0 else 'var(--text)'}">{n_ok}/{len(n_sched)}</div><div class="l">routines healthy</div></div>
   <div class="stat"><div class="n" style="color:{'#B91C1C' if n_issue else 'var(--text)'}">{n_issue}</div><div class="l">issues (all sources)</div></div>
   <div class="stat"><div class="n" style="color:{'#2B6CB0' if n_new else 'var(--text)'}">{n_new}</div><div class="l">awaiting first run</div></div>
-  <div class="stat"><div class="n">{n_queue}</div><div class="l">open digest items</div></div>
+  <div class="stat"><div class="n">{n_queue}</div><div class="l">open digest items</div></div>{openrouter_tile}
 </div>
 
 {attention_html}
@@ -1005,7 +1021,7 @@ ops-watcher may not have run. Check the Scheduled panel, or refresh the snapshot
 <section id="servers"><h2>Servers</h2>
 <div class="servers">{server_spans}</div></section>
 
-<section id="digest"><h2>Digest queue (Lane 2)</h2>
+{openrouter_html}<section id="digest"><h2>Digest queue (Lane 2)</h2>
 <ul class="dglist">{digest_rows}</ul>
 <div class="sub">Delivered nightly by <strong>evening-digest</strong> · expiring at day 12 · stale at day 14 (per ESCALATION-POLICY.md)</div></section>
 
@@ -1048,6 +1064,7 @@ def main():
     digest_items, digest_counts = read_digest(now)
     jobs = check_script_jobs(now, heartbeats)
     servers = check_servers(now)
+    openrouter = openrouter_usage.collect(now)
 
     active = [t for t in assessed if not t["oneTime"] and t["enabled"] and t["status"] != "manual"]
     bad_routines = [t for t in active if t["status"] in BAD_ROUTINE]
@@ -1062,6 +1079,7 @@ def main():
         "tasks": assessed,
         "script_jobs": jobs,
         "servers": servers,
+        "openrouter": openrouter,
         "digest": {"counts": digest_counts, "open_items": digest_items},
         "summary": {"active": len(active), "ok": sum(1 for t in active if t["status"] == "ok"),
                     "pending": sum(1 for t in active if t["status"] == "pending"),
@@ -1076,7 +1094,7 @@ def main():
     STATUS_OUT.write_text(json.dumps(payload, indent=2))
     HISTORY_DIR.mkdir(exist_ok=True)
     (HISTORY_DIR / f"ops-status-{now.strftime('%Y-%m-%d')}.json").write_text(json.dumps(payload, indent=2))
-    HTML_OUT.write_text(render_html(assessed, digest_items, digest_counts, jobs, servers, now))
+    HTML_OUT.write_text(render_html(assessed, digest_items, digest_counts, jobs, servers, now, openrouter))
 
     print(f"OPS-WATCH {now.strftime('%Y-%m-%d %H:%M %Z')}")
     print(f"ROUTINES: {len(active)} active — {payload['summary']['ok']} OK, "
@@ -1106,6 +1124,10 @@ def main():
         print(f"  [{s['status'].upper()}] {s['id']} — {s['detail']}")
     for s in warn_servers:
         print(f"  [UNREACHABLE] {s['id']} — {s['detail']} (amber — not escalation-worthy alone)")
+    if openrouter["status"] != "off":
+        print(f"OPENROUTER: {openrouter['status']}, {len(openrouter['keys'])} key(s) read")
+        if openrouter["status"] != "ok":
+            print(f"  [FLAG] openrouter-credit — {openrouter['detail']} (amber — Lane 2, not escalation-worthy alone)")
     print(f"DIGEST: {digest_counts.get('new', 0)} new, {digest_counts.get('expiring', 0)} expiring, "
           f"{digest_counts.get('stale', 0)} stale")
     for i in aging:

@@ -14,6 +14,7 @@
 - [morning_page.py](morning_page.py): read-only one-screen Morning Page over ops-status + token burn + plan limits; writes only morning-page.html.
 - [samples/](samples/): scrubbed samples of the gitignored runtime data shapes.
 
+- [openrouter_usage.py](openrouter_usage.py): OpenRouter credit left and spend per key, read-only; called by watch.py.
 - [daily_summary.py](daily_summary.py): the one daily #ops-control summary, sent by the launchd poller.
 - [tests/](tests/): stdlib unit tests, including synthetic watchdog incident replays.
 
@@ -25,5 +26,6 @@
 - Health comes from watch.py's computation only; agents never hand-assign statuses.
 - tokenburn health keys off the last-success stamp — watchdog log silence is healthy, not stale.
 - Remote-server unreachable = amber, never an escalation alone; reachable-but-stale = red.
+- OpenRouter credit is amber at worst, never an escalation; its management key is never printed, stored in runs/ or committed.
 - mission-control.html, morning-page.html and runs/ are generated/runtime — never committed, never hand-edited.
 - morning_page.py never writes to any source it reads; routines keep their own outputs untouched.

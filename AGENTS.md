@@ -25,6 +25,7 @@ noticing an absent Slack ping.**
 | `watch.py` | yes | The whole engine: routine health calc, launchd checks, server probes, dashboard render. |
 | `morning_page.py` | yes | **Read-only** one-screen Morning Page renderer: bullet summary, today's fires timeline, needs-a-look, alerts, fleet, Claude plan limits, token burn by vendor (+7-day cost). Reads `ops-status.json`, the snapshot, heartbeats, the digest queue, the Token Burn JSON files, and the Command Center's `USAGE_SUMMARY`; writes only `morning-page.html`. |
 | `fleet_watchdog.py` | yes | **Out-of-band** liveness monitor run by launchd, NOT by Claude. Judges routine health from work artifacts + the Claude app log; never from `lastRunAt`. See `WATCHDOG.md`. |
+| `openrouter_usage.py` | yes | OpenRouter credit left and spend per API key (read-only). Called by `watch.py` only; run by hand it prints the same block. |
 | `daily_summary.py` | yes | The one daily #ops-control message, sent by `slack_ops_poller.py` each morning. Reads `ops-status.json`; never re-judges a status. |
 | `WATCHDOG.md` | yes | Why the fleet watchdog exists (the 2026-08-19 outage), how it detects, and how to operate/test it. |
 | `runs/daily-summary-state.json` | **no (gitignored)** | Whether today's summary went out. |
@@ -38,6 +39,7 @@ noticing an absent Slack ping.**
 | `morning-page.html` | **no (gitignored)** | Generated Morning Page — rebuilt after every `watch.py` run; never hand-edit. |
 | `runs/hosts.local.json` | **no (gitignored)** | Tailnet hostnames: `studio_host`, `hub_url`, `screener_url`. Read by `watch.py` (SERVERS) and `morning_page.py` (SOURCE_LINKS). Without it the probes fall back to `eds-mac-studio.local` and the hub links to `localhost:8800`. Sample in `samples/`. |
 | `runs/morning-page.local.json` | **no (gitignored)** | Slack workspace + channel ids for the Morning Page's channel links. Sample in `samples/`. |
+| `runs/openrouter.local.json` | **no (gitignored)** | `warn_below_usd`: the OpenRouter balance at which Mission Control says LOW. Never holds the key. Sample in `samples/`. |
 | `CONFIG.local.md` | **no (gitignored)** | Real values for placeholders in committed docs (`<SLACK_WORKSPACE>`, `<SLACK_CHANNEL_ID>`, `<SLACK_USER_ID>` in OPS-RUNBOOK.md). |
 | `runs/` | **no (gitignored)** | Runtime data: task snapshot, heartbeats, ops-status, dated history archives. |
 
@@ -58,6 +60,9 @@ External dependencies (read, never owned here):
   job, read over Tailscale by `check_gainers_analysis()`. Fields and health rules are owned by
   `projects/gainers-analysis/MONITORING.md` in `edmatibag9Dev/rob-booker-chat-api`. Read-only GET,
   5 s timeout. Its `stuck` and `unreachable` are in `BAD_JOB` (Ed asked for both to alert).
+
+- OpenRouter management API (2027-01-01): `GET /api/v1/credits` and `GET /api/v1/keys`, with the key in
+  `~/.config/claude-alerts/openrouter_management_key` (chmod 600, owner-provisioned). No key file = off.
 
 ## The data contract
 
@@ -84,8 +89,9 @@ proposal (`class`, `restart_eligible`, `blocked_by`, `session_id`, `summary`). W
 routine's `status` is never changed — the proposal is report-only.
 
 **`runs/ops-status.json`** — the engine's output: `{generated_at, tasks[], script_jobs[], servers[],
-digest, summary}`. A dated copy lands in `runs/history/ops-status-<date>.json` per run (history-strip
-data).
+openrouter, digest, summary}`. A dated copy lands in `runs/history/ops-status-<date>.json` per run (history-strip
+data). `openrouter` is `{status: off|ok|low|unreadable, detail, balance, used, warn_below, unlisted, keys[]}`;
+`keys[]` is `{name, disabled, day, week, month, total, last_used, limit_left}` in dollars, UTC periods.
 
 Invariants an agent must preserve:
 1. `heartbeat.jsonl` and `digest.jsonl` are **append-only** — never rewrite, reorder, or delete rows.
@@ -115,6 +121,9 @@ Invariants an agent must preserve:
     the very outage it has to report. A status it does not know is listed as broken, never dropped.
 11. `SHADOW` in watch.py flips to False only on Ed's explicit approval after the shadow review. Until
     then a shadow proposal must never change a routine's `status`.
+13. OpenRouter credit is amber at worst (also in the daily summary) and never sets ESCALATE-CANDIDATE. `openrouter_usage.py` only ever sends
+    GET, never follows a redirect, and copies named fields only: the API's `label` field holds part of a real
+    key. The management key never appears in output, logs, `runs/`, a commit or a chat.
 
 ## How it works
 
@@ -165,6 +174,8 @@ Pipeline — native Mac runtime.
   finding texts. Samples in `samples/` are the committed stand-ins.
 - No emails, Slack IDs, tokens, or keys in committed files. Home paths and LAN hostnames
   (`eds-mac-studio.local`) are acceptable per the repo standard.
+- OpenRouter key names, balances and spend are private: they exist only in `runs/` and the rendered pages. Docs,
+  tests and samples use made-up names and amounts.
 - Digest item texts pass through the dashboard — they may reference other projects; that is why the
   rendered HTML stays gitignored.
 - Tailnet hostnames (`*.ts.net`) never appear in committed files; they live in `runs/hosts.local.json`. Docs use `<STUDIO_TAILNET_HOST>` / `<MACBOOK_TAILNET_HOST>`.
@@ -173,7 +184,7 @@ Pipeline — native Mac runtime.
 
 Run before declaring a change done:
 
-1. `python3 watch.py` exits 0 and prints ROUTINES / SCRIPT-JOBS / SERVERS / DIGEST / ESCALATE lines.
+1. `python3 watch.py` exits 0 and prints ROUTINES / SCRIPT-JOBS / SERVERS / DIGEST / ESCALATE lines (plus OPENROUTER once its key file exists).
 2. `runs/ops-status.json` parses and `summary` counts match the printed lines.
 3. `mission-control.html` opens with no missing sections (groups, script jobs, servers, digest, retired).
 3b. `python3 morning_page.py` exits 0, prints a MORNING-PAGE line with no unexpected `gaps:`, and

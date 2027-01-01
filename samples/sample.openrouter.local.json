@@ -1,0 +1,4 @@
+{
+  "_comment": "Copy to runs/openrouter.local.json (gitignored). Dollars left at which Mission Control says LOW. The key is NOT stored here: see README, OpenRouter credit.",
+  "warn_below_usd": 3
+}

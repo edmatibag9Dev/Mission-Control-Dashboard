@@ -83,6 +83,28 @@ class Day(unittest.TestCase):
         self.assertIn("`dashboards-sync` FAILED: last line pushed=False &lt;x&gt; &amp; y", text)
         self.assertIn("`dashboards-server` UNREACHABLE", text)
 
+    def test_openrouter_credit(self):
+        made = at("2026-12-31 08:06")
+
+        def text(**block):
+            return D.render(dict(status(made), openrouter=block), made, None, made)
+        self.assertIn("all OK\n", text(status="ok", balance=9.874, detail="x"))
+        self.assertIn(" · OpenRouter $9.87 left · checked 8:06 AM MST", text(status="ok", balance=9.874, detail="x"))
+        low = text(status="low", balance=1.2, detail="$1.20 left, under your $3.00 warning level")
+        self.assertIn("nothing broken, 1 to watch", low)
+        self.assertIn("• OpenRouter credit LOW: $1.20 left, under your $3.00 warning level", low)
+        unread = text(status="unreadable", balance=None, detail="OpenRouter rejected the key")
+        self.assertIn("• OpenRouter credit UNREADABLE: OpenRouter rejected the key", unread)
+        self.assertNotIn("— left", unread)
+        for off in ({}, {"status": "off"}):
+            self.assertNotIn("OpenRouter", text(**off))
+
+    def test_low_credit_is_listed_even_on_a_bad_day(self):
+        made = at("2026-12-31 08:06")
+        data = dict(status(made), openrouter={"status": "low", "balance": 0, "detail": "$0.00 left"})
+        data["tasks"] = [{"taskId": "t%d" % i, "status": "missed", "detail": "x"} for i in range(40)]
+        self.assertIn("OpenRouter $0.00 left", D.render(data, made, None, made))
+
     def test_dead_watcher_reads_as_unknown_not_healthy(self):
         self.status.write_text(json.dumps(status(at("2026-12-30 21:17"))))
         self.run_day(at("2026-12-31 00:00"), at("2026-12-31 23:57"))

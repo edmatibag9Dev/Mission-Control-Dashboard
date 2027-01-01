@@ -53,6 +53,11 @@ and swept every morning by an agent that only interrupts when something is actua
   HEAD of the Studio hub's `catalog.json`, whose `Last-Modified` is the hub index job's success stamp
   (stale past 1 h). Plus a remote HTTP HEAD of the Mac Studio screener with
   `Last-Modified` freshness; an asleep remote host shows amber, never a false red.
+- **OpenRouter credit** (`openrouter_usage.py`, 2027-01-01) — the prepaid credit left on OpenRouter and the spend
+  per API key today, this week, this month and all time. Keys are named after the job that uses them, so this
+  reads as spend per job. It turns amber when the balance drops under a level you choose, when a key has used up
+  its own limit, or when the figures cannot be read; it never escalates. Shown on both pages. Off until its key
+  file exists (see How to Use).
 - **Grouped dashboard** — 9 purpose-group cards with health rollups (retired and one-time tasks
   live only in the collapsed section at the bottom, so they never drag a card's count down), script-jobs table, servers
   strip, global attention list, Lane-2 digest queue view, and a >26h staleness banner that exposes a
@@ -78,7 +83,7 @@ and swept every morning by an agent that only interrupts when something is actua
 - **Escalation-policy routing** — the daily `ops-watcher` task DMs Ed only for severity-gate issues,
   files noteworthy items to the evening digest, and stays silent on healthy days.
 - **Daily summary** (`daily_summary.py`, 2026-12-30) — one #ops-control message each morning with the
-  OK counts for routines, script jobs and servers and a line per problem. It is sent by the launchd
+  OK counts for routines, script jobs and servers, the OpenRouter credit left, and a line per problem. It is sent by the launchd
   poller, not by Claude, and says "DATA IS OLD, health unknown" when the dashboard did not refresh.
 
 ### STALLED verdict (added 2026-09-03, committed 2026-09-04)
@@ -93,6 +98,7 @@ and swept every morning by an agent that only interrupts when something is actua
 | `watch.py` | The engine: health computation + dashboard render (stdlib only). |
 | `morning_page.py` | Read-only Morning Page renderer (stdlib only) — writes `morning-page.html` and nothing else. |
 | `fleet_watchdog.py` | Out-of-band hourly liveness monitor (launchd, no Claude dependency) — alerts #ops-control (fallback #ai-briefing) on a blocked sign-in, fleet silence, or a single stale routine. A stale-sign-in warning alone no longer alerts (2026-12-30). |
+| `openrouter_usage.py` | Reads OpenRouter credit and spend per key (read-only, stdlib only); run by hand it prints them. |
 | `daily_summary.py` | Builds and sends the one daily #ops-control summary; run it by hand to print today's message without sending. |
 | `tests/` | Stdlib unit tests, including synthetic replays of the watchdog's real outages and false alarms. |
 | `slack_ops_poller.py` | Inbound #ops-control command poller (launchd, no Claude dependency) — `status`/`help`/`kick` handled directly, `rerun`/`ack` queued for the fleet-sentinel task. Phase 4b. Also triggers the daily summary. |
@@ -100,6 +106,7 @@ and swept every morning by an agent that only interrupts when something is actua
 | `SCHEDULE.md` | How the daily sweep is scheduled and its runtime prerequisites. |
 | `OPS-RUNBOOK.md` | Operator runbook: the detect/repair/command system in one picture, the five Slack commands, incident playbooks by failure class, and the full rebuild appendix. |
 | `samples/sample.hosts.local.json` | Shape of `runs/hosts.local.json`: tailnet hostnames for the Studio probes and hub links (gitignored). |
+| `samples/sample.openrouter.local.json` | Shape of `runs/openrouter.local.json`: the low-credit warning level (gitignored). |
 | `samples/` | Scrubbed samples of the gitignored runtime data. |
 | `CONTRIBUTING.md` | Commit format + README standards (canonical copy). |
 | `CHANGELOG.md` | Dated log of notable changes. |
@@ -148,6 +155,25 @@ channel in the Slack app when `runs/morning-page.local.json` holds the channel i
 `samples/sample.morning-page.local.json` and fill it in). Group membership, launchd jobs, and servers
 are configured in the constants at the top of `watch.py`.
 
+### OpenRouter credit (optional, one-time setup)
+
+Jobs' own keys cannot read the balance or other keys' spend, so this needs a separate read-only key.
+
+1. On OpenRouter, open Settings, then Management API Keys, then New key. Set an expiration. Under Access level
+   choose **Custom**, set **Billing** and **API keys** to **Read Only**, and leave the rest at None.
+2. Leave the new key on screen. In Terminal (not in an AI chat), run this first; then copy the key, paste it at the
+   prompt and press Return. Nothing is shown as you paste, and the key stays out of your shell history:
+
+   ```bash
+   mkdir -p ~/.config/claude-alerts && (umask 077; printf 'Paste the key, then Return: '; read -rs K; printf %s "$K" > ~/.config/claude-alerts/openrouter_management_key; echo)
+   ```
+
+3. Copy `samples/sample.openrouter.local.json` to `runs/openrouter.local.json` and set `warn_below_usd`.
+4. Check it: `python3 openrouter_usage.py` prints the balance and spend, and writes nothing. The pages pick it up
+   on the next `watch.py` run.
+
+To turn it off, delete the key file, and delete the key on OpenRouter.
+
 ### Update / refresh
 
 Edit constants in `watch.py` (`GROUPS`, `SCRIPT_JOBS_STATIC`, `SERVERS`) to change coverage; run the
@@ -180,6 +206,9 @@ update `samples/` instead when a shape changes.
   `~/Documents/Claude/claude-token-dashboard.html` (plan limits scraped by the 6:10 PM task), and
   `AI-orchestration-layer/runs/repair.jsonl` + `ops-commands.jsonl` (restarts, queued Slack commands).
   Token data is a day behind in the morning render; the 8 PM render catches up.
+- OpenRouter management API (https://openrouter.ai/docs/guides/overview/auth/fine-grained-management-keys) —
+  `GET /api/v1/credits` (credit bought and used) and `GET /api/v1/keys` (spend per key). Needs a read-only
+  management key. Two calls per `watch.py` run, 8 s timeout, one retry.
 - Servers: localhost port 8800 (hub root), `https://<STUDIO_TAILNET_HOST>:8444/index.html` (screener) and the
   dashboard-hub catalog `https://<STUDIO_TAILNET_HOST>/catalog.json` (stale past 1 h).
 
@@ -210,6 +239,12 @@ update `samples/` instead when a shape changes.
 - Morning Page: the page-staleness banner trusts the viewing device's clock. A device with a wrong
   clock shows it early or late; it never affects the rendered figures.
 
+- OpenRouter: spend is per key, not per job. Two jobs on one key share a row, and a job's first run on a new key
+  starts a new row.
+- OpenRouter: days, weeks and months follow UTC, so "today" starts at 5 PM the day before in Phoenix.
+- OpenRouter: the figures are as of the last `watch.py` run. Spend by deleted keys appears only in the "Not tied
+  to a listed key" row, and keys in another OpenRouter workspace may be missing from the list.
+- OpenRouter: tested against a fake server that follows the published format, not the live service.
 - Daily summary: one message a day is final. If the morning check lands after a "data is old" message,
   the good news waits for the next morning.
 - Daily summary: it shows the state at the morning check; later failures reach Slack through ops-watcher,
@@ -228,6 +263,8 @@ update `samples/` instead when a shape changes.
 - **Heartbeat coverage gaps:** heartbeat absence is treated as neutral, never as failure.
 - **STALLED cause unknown:** the detail text lists both causes and points at the task's run history.
 - **Stale between sweeps:** refresh on demand with `python3 watch.py` (see How to Use).
+- **OpenRouter spend per job:** give each job its own key, named after the job.
+- **OpenRouter key expired:** the page says "rejected the key"; repeat the one-time setup with a new key.
 - **OpenAI cost `n/a`:** no workaround in this repo; adding that belongs to the Token Burn Dashboard
   repo.
 - **Slack per-channel counts:** no workaround until Phase 2; channel rows still link to the channel.
@@ -244,4 +281,4 @@ agent, arithmetic to the script. Escalation semantics come from the AI-orchestra
 ESCALATION-POLICY.md four-lane contract.
 
 ---
-*Last updated: 2026-12-30*
+*Last updated: 2027-01-01*

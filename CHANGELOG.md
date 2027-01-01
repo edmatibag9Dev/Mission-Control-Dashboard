@@ -4,6 +4,27 @@ All notable changes to Mission Control Dashboard are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); dates are America/Los_Angeles.
 Gitignored data/output files are never committed.
 
+## [2027-01-01] — OpenRouter credit and spend per job
+
+Credit ran short on 2026-12-29 and the AI briefing lost its quality score; no page showed the balance or which job
+was spending it.
+
+### Added
+- **`openrouter_usage.py`** — reads the credit left and the spend per API key with two read-only calls. Amber under
+  a balance Ed chooses, when a key is at its own limit, or when the figures cannot be read. Off until
+  `~/.config/claude-alerts/openrouter_management_key` exists.
+- **`watch.py`** — an `openrouter` block in `ops-status.json`, a tile and a section on Mission Control, a line under
+  Needs attention when amber, and an `OPENROUTER:` line for the runner. It never sets ESCALATE-CANDIDATE.
+- **`morning_page.py`** — a summary bullet, a tile, and a Needs-a-look row when amber. Still no network calls.
+- **`daily_summary.py`** — the #ops-control message carries the credit left every day, and a "to watch" line when it
+  is low or unreadable. No key names, except a key that is at its own limit.
+- **`tests/test_openrouter_usage.py`**, **`samples/sample.openrouter.local.json`**.
+
+### Security
+- The key needs Billing and API keys at Read Only and nothing else. It is never printed or stored, redirects are
+  refused, and the API's partly masked key label is dropped.
+
+
 ## [2026-12-30] — One daily summary in #ops-control
 
 ### Added
